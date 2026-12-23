@@ -8,9 +8,11 @@ import (
 	"regexp/syntax"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/corazawaf/coraza/v3/experimental/plugins"
+	"github.com/corazawaf/coraza/v3/experimental/plugins/macro"
 	"github.com/corazawaf/coraza/v3/experimental/plugins/plugintypes"
 	re2 "github.com/wasilibs/go-re2"
 	"github.com/wasilibs/go-re2/experimental"
@@ -22,6 +24,7 @@ type rx struct {
 	prefilter    func(string) bool
 	exactMatch   string
 	exactMatchCI bool
+	bytewise     bool // retry non-ASCII values with each byte as a character
 }
 
 type rxCompiled struct {
@@ -30,11 +33,74 @@ type rxCompiled struct {
 	prefilter    func(string) bool
 	exactMatch   string
 	exactMatchCI bool
+	bytewise     bool // retry non-ASCII values with each byte as a character
 }
 
 var _ plugintypes.Operator = (*rx)(nil)
 
+// noMemoizer builds every value. A nil Memoizer would fall back to the process-wide
+// cache of the memoize_builders tag.
+type noMemoizer struct{}
+
+func (noMemoizer) Do(_ string, fn func() (any, error)) (any, error) { return fn() }
+
+// maxRxMacroCache bounds the expanded patterns kept by a rule with a macro.
+const maxRxMacroCache = 64
+
+// rxMacro is an @rx whose pattern holds a macro. The pattern is expanded on each
+// evaluation and the compiled result is cached per expanded text.
+type rxMacro struct {
+	macro   macro.Macro
+	options plugintypes.OperatorOptions
+	mu      sync.Mutex
+	cache   map[string]plugintypes.Operator // nil value: the expanded text does not compile
+	// charOnly is set by CharMatchOnly and passed to every expanded pattern.
+	charOnly bool
+}
+
+var _ plugintypes.Operator = (*rxMacro)(nil)
+
+func (o *rxMacro) Evaluate(tx plugintypes.TransactionState, value string) bool {
+	expanded := o.macro.Expand(tx)
+	o.mu.Lock()
+	op, ok := o.cache[expanded]
+	o.mu.Unlock()
+	if !ok {
+		opts := o.options
+		opts.Arguments = expanded
+		opts.Memoizer = noMemoizer{} // expanded text can be client controlled, do not keep it forever
+		op, _ = newStaticRX(opts)
+		if c, ok := op.(*rx); ok && o.charOnly {
+			c.CharMatchOnly()
+		}
+		o.mu.Lock()
+		if len(o.cache) >= maxRxMacroCache {
+			o.cache = map[string]plugintypes.Operator{}
+		}
+		o.cache[expanded] = op
+		o.mu.Unlock()
+	}
+	if op == nil {
+		return false
+	}
+	return op.Evaluate(tx, value)
+}
+
 func newRX(options plugintypes.OperatorOptions) (plugintypes.Operator, error) {
+	if strings.Contains(options.Arguments, "%{") {
+		// A pattern that is not a valid macro (such as a%{2}) stays a plain expression.
+		// An invalid expression such as "(%{" compiles as a macro with no variable.
+		if m, err := macro.NewMacro(options.Arguments); err == nil && m.(interface{ IsExpandable() bool }).IsExpandable() {
+			return &rxMacro{macro: m, options: options, cache: map[string]plugintypes.Operator{}}, nil
+		}
+	}
+	return newStaticRX(options)
+}
+
+func newStaticRX(options plugintypes.OperatorOptions) (plugintypes.Operator, error) {
+	options.Arguments = pcreSpaceClasses(options.Arguments)
+	options.Arguments = asciiFold(options.Arguments)
+
 	var data string
 	if shouldNotUseMultilineRegexesOperatorByDefault {
 		data = fmt.Sprintf("(?s)%s", options.Arguments)
@@ -52,7 +118,7 @@ func newRX(options plugintypes.OperatorOptions) (plugintypes.Operator, error) {
 		if err != nil {
 			return nil, err
 		}
-		c := &rxCompiled{re: re}
+		c := &rxCompiled{re: re, bytewise: countsMultibyte(data)}
 		if options.RxPreFilterEnabled {
 			c.minLen = minMatchLength(data)
 			c.prefilter = prefilterFunc(data)
@@ -79,10 +145,20 @@ func newRX(options plugintypes.OperatorOptions) (plugintypes.Operator, error) {
 		prefilter:    c.prefilter,
 		exactMatch:   c.exactMatch,
 		exactMatchCI: c.exactMatchCI,
+		bytewise:     c.bytewise,
 	}, nil
 }
 
+// CharMatchOnly turns off the retry with each byte as a character. A negated rule
+// calls it: its result must come from the character match alone, or a value the
+// pattern accepts only bytewise would stop the rule from firing.
+func (o *rx) CharMatchOnly() { o.bytewise = false }
+
+// CharMatchOnly does the same for every pattern the macro expands to.
+func (o *rxMacro) CharMatchOnly() { o.charOnly = true }
+
 func (o *rx) Evaluate(tx plugintypes.TransactionState, value string) bool {
+	// Prefiltering evaluation is performed here, skipping regex evaluation for clearly non-matching inputs.
 	if len(value) < o.minLen {
 		return false
 	}
@@ -93,23 +169,62 @@ func (o *rx) Evaluate(tx plugintypes.TransactionState, value string) bool {
 	// The \n guard protects against multi-line inputs where (?m)$ matches
 	// before a newline (e.g. "Upload\nmore" would satisfy (?sm)^Upload$).
 	if o.exactMatch != "" && !strings.ContainsRune(value, '\n') {
+		var ok bool
 		if o.exactMatchCI {
-			return strings.EqualFold(value, o.exactMatch)
+			ok = strings.EqualFold(value, o.exactMatch)
+		} else {
+			ok = value == o.exactMatch
 		}
-		return value == o.exactMatch
+		// The whole input is the match: store it as the regex path would.
+		if ok && tx.Capturing() {
+			tx.CaptureField(0, value)
+		}
+		return ok
 	}
 
+	if utf8.ValidString(value) {
+		if o.match(tx, value, nil) {
+			return true
+		}
+	} else if text, offsets := replaceInvalidUTF8(value); o.match(tx, text, func(start, end int) string {
+		return value[offsets[start]:offsets[end]]
+	}) {
+		return true
+	}
+	if o.bytewise && !isASCII(value) {
+		text := bytesAsRunes(value)
+		return o.match(tx, text, func(start, end int) string { return runesAsBytes(text[start:end]) })
+	}
+	return false
+}
+
+// match runs the expression on value. When value is a rewritten form of the input,
+// original returns the input bytes behind value[start:end], for the captures.
+func (o *rx) match(tx plugintypes.TransactionState, value string, original func(start, end int) string) bool {
 	if tx.Capturing() {
+		// FindStringSubmatchIndex returns a slice of index pairs [start0, end0, start1, end1, ...]
+		// instead of allocating new strings for each capture group. We then slice the original
+		// input value[start:end] to get zero-allocation substrings.
 		match := o.re.FindStringSubmatchIndex(value)
 		if match == nil {
 			return false
 		}
+		// match has 2 entries per group: match[2*i] is the start index,
+		// match[2*i+1] is the end index for capture group i. Group 0 is
+		// the full match, groups 1..N are the parenthesized sub-expressions.
 		for i := 0; i < len(match)/2; i++ {
-			if i == 9 {
+			if i == 10 {
 				return true
 			}
+			// A negative start index means the group did not participate in the match
+			// (e.g. an optional group like (foo)? when foo is absent).
 			if match[2*i] >= 0 {
-				tx.CaptureField(i, value[match[2*i]:match[2*i+1]])
+				start, end := match[2*i], match[2*i+1]
+				if original != nil {
+					tx.CaptureField(i, original(start, end))
+				} else {
+					tx.CaptureField(i, value[start:end])
+				}
 			} else {
 				tx.CaptureField(i, "")
 			}
@@ -143,7 +258,7 @@ func (o *binaryRX) Evaluate(tx plugintypes.TransactionState, value string) bool 
 			return false
 		}
 		for i, c := range match {
-			if i == 9 {
+			if i == 10 {
 				return true
 			}
 			tx.CaptureField(i, c)
@@ -160,7 +275,8 @@ func RegisterRX() {
 }
 
 // matchesArbitraryBytes checks for control sequences for byte matches in the expression.
-// If the sequences are not valid utf8, it returns true.
+// It returns true if a hex or octal escape names a byte >= 0x80, or if the decoded
+// expression is not valid utf8.
 func matchesArbitraryBytes(expr string) bool {
 	decoded := make([]byte, 0, len(expr))
 	for i := 0; i < len(expr); i++ {
@@ -173,15 +289,24 @@ func matchesArbitraryBytes(expr string) bool {
 			decoded = append(decoded, expr[i:]...)
 			break
 		}
-		if expr[i+1] != 'x' {
+		// Byte escapes are spelled \xNN, \x{NN} or octal \ooo.
+		if expr[i+1] != 'x' && (expr[i+1] < '0' || expr[i+1] > '7') {
 			decoded = append(decoded, expr[i])
 			continue
 		}
 
+		// Handle braced hex escapes like \x{bc} by converting to the
+		// unbraced form \xbc so strconv.UnquoteChar can parse them.
 		sub := expr[i:]
-		advance := 3
-		if len(sub) >= 6 && sub[2] == '{' {
+		advance := 3 // default for \xNN and \ooo (4 chars total, skip 3 extra)
+		if expr[i+1] == 'x' && len(sub) >= 6 && sub[2] == '{' {
 			if end := strings.IndexByte(sub, '}'); end != -1 {
+				if end-3 > 2 {
+					// More than two digits is a code point, not a byte.
+					decoded = append(decoded, 'x')
+					i += end
+					continue
+				}
 				sub = `\x` + sub[3:end]
 				advance = end
 			}
@@ -189,10 +314,14 @@ func matchesArbitraryBytes(expr string) bool {
 
 		v, mb, _, err := strconv.UnquoteChar(sub, 0)
 		if err != nil || mb {
+			// Wasn't a byte escape sequence, shouldn't happen in practice.
 			decoded = append(decoded, expr[i])
 			continue
 		}
 
+		if v >= 0x80 {
+			return true
+		}
 		decoded = append(decoded, byte(v))
 		i += advance
 	}
