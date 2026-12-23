@@ -1,7 +1,7 @@
 // Copyright 2022 Juan Pablo Tosso and the OWASP Coraza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build coraza.rule.no_regex_multiline
+//go:build !coraza.rule.regex_multiline
 
 package wasilibs
 
@@ -57,8 +57,31 @@ func TestRx(t *testing.T) {
 			want:    true,
 		},
 		{
+			// Byte patterns get the same dotall flag
+			pattern: `hello.*world[\xa0]?`,
+			input:   "hello\nworld",
+			want:    true,
+		},
+		{
+			pattern: `\xff\xd8.*<\?php`,
+			input:   "\xff\xd8\n<?php",
+			want:    true,
+		},
+		{
+			// A pattern can still turn dotall off
+			pattern: `(?-s)hello.*world[\xa0]?`,
+			input:   "hello\nworld",
+			want:    false,
+		},
+		{
 			// Requires multiline disabled by default
 			pattern: `^hello.*world`,
+			input:   "test\nhello\nworld",
+			want:    false,
+		},
+		{
+			// The same for byte patterns
+			pattern: `^hello.*world[\xa0]?`,
 			input:   "test\nhello\nworld",
 			want:    false,
 		},

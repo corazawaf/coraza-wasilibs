@@ -43,7 +43,7 @@ func newRX(options plugintypes.OperatorOptions) (plugintypes.Operator, error) {
 	}
 
 	if matchesArbitraryBytes(data) {
-		return newBinaryRX(options)
+		return newBinaryRX(data, options)
 	}
 
 	cacheKey := fmt.Sprintf("rx:%v:%s", options.RxPreFilterEnabled, data)
@@ -126,9 +126,9 @@ type binaryRX struct {
 
 var _ plugintypes.Operator = (*binaryRX)(nil)
 
-func newBinaryRX(options plugintypes.OperatorOptions) (plugintypes.Operator, error) {
-	data := options.Arguments
-
+// newBinaryRX compiles data, the pattern already wrapped with the mode flags, on the
+// byte matcher, so byte patterns get the same flags as the others.
+func newBinaryRX(data string, options plugintypes.OperatorOptions) (plugintypes.Operator, error) {
 	re, err := memoizeDo(options.Memoizer, memoizeKey("binaryrx", data), func() (*re2.Regexp, error) { return experimental.CompileLatin1(data) })
 	if err != nil {
 		return nil, err
