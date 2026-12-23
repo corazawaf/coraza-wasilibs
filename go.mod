@@ -7,7 +7,7 @@ require (
 	github.com/magefile/mage v1.17.0
 	github.com/wasilibs/go-aho-corasick v0.6.0
 	github.com/wasilibs/go-libinjection v0.7.1
-	github.com/wasilibs/go-re2 v1.6.0
+	github.com/wasilibs/go-re2 v1.8.0
 	golang.org/x/sync v0.25.0
 )
 
@@ -26,6 +26,7 @@ require (
 	github.com/tidwall/match v1.1.1 // indirect
 	github.com/tidwall/pretty v1.2.1 // indirect
 	github.com/valllabh/ocsf-schema-golang v1.0.3 // indirect
+	github.com/wasilibs/wazero-helpers v0.0.0-20240620070341-3dff1577cd52 // indirect
 	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect

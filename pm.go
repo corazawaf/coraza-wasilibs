@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/corazawaf/coraza/v3/experimental/plugins"
 	"github.com/corazawaf/coraza/v3/experimental/plugins/plugintypes"
@@ -30,8 +31,7 @@ var _ plugintypes.Operator = (*pm)(nil)
 func newPM(options plugintypes.OperatorOptions) (plugintypes.Operator, error) {
 	data := options.Arguments
 
-	data = strings.ToLower(data)
-	dict := strings.Split(data, " ")
+	dict := pmPatterns(pmDict(data))
 	builder := ahocorasick.NewAhoCorasickBuilder(ahocorasick.Opts{
 		AsciiCaseInsensitive: true,
 		MatchOnlyWholeWords:  false,
@@ -39,10 +39,14 @@ func newPM(options plugintypes.OperatorOptions) (plugintypes.Operator, error) {
 		DFA:                  true,
 	})
 
-	m, _ := memoizeDo(options.Memoizer, data, func() (any, error) { return builder.Build(dict), nil })
+	m, _ := memoizeDo(options.Memoizer, memoizeKey("pm", dict...), func() (ahocorasick.AhoCorasick, error) { return builder.Build(dict), nil })
+	return &pm{matcher: m, minLen: minPatternLen(dict)}, nil
+}
 
-	// TODO this operator is supposed to support snort data syntax: "@pm A|42|C|44|F"
-	return &pm{matcher: m.(ahocorasick.AhoCorasick), minLen: minPatternLen(dict)}, nil
+// pmDict splits the argument into phrases, separated by runs of white space
+// outside |hex| parts, and decodes the hex parts (see decodeHexContent).
+func pmDict(data string) []string {
+	return decodeHexContent(data, true)
 }
 
 func (o *pm) Evaluate(tx plugintypes.TransactionState, value string) bool {
@@ -50,6 +54,20 @@ func (o *pm) Evaluate(tx plugintypes.TransactionState, value string) bool {
 		return false
 	}
 	return pmEvaluate(o.matcher, tx, value)
+}
+
+// pmPatterns returns each phrase as written, plus its lower-cased form when the
+// phrase has a non-ASCII byte (the matcher folds only ASCII letters).
+func pmPatterns(phrases []string) []string {
+	patterns := make([]string, 0, len(phrases))
+	for _, p := range phrases {
+		patterns = append(patterns, p)
+		// strings.ToLower turns an invalid byte into U+FFFD, a phrase nobody wrote.
+		if lower := strings.ToLower(p); lower != p && !isASCII(p) && utf8.ValidString(p) {
+			patterns = append(patterns, lower)
+		}
+	}
+	return patterns
 }
 
 // minPatternLen returns the length of the shortest pattern.
@@ -70,19 +88,16 @@ func minPatternLen(patterns []string) int {
 }
 
 func pmEvaluate(matcher ahocorasick.AhoCorasick, tx plugintypes.TransactionState, value string) bool {
-	if !tx.Capturing() {
-		// Not capturing so just one match is enough.
-		return len(matcher.FindN(value, 1)) > 0
+	matches := matcher.FindN(value, 1)
+	if len(matches) == 0 {
+		return false
 	}
-
-	var numMatches int
-	for _, m := range matcher.FindN(value, 10) {
-		tx.CaptureField(numMatches, value[m.Start():m.End()])
-		numMatches++
-	}
-
-	return numMatches > 0
+	// Only the first phrase is captured, as TX.0. TX.1 to TX.9 belong to @rx groups.
+	tx.CaptureField(0, value[matches[0].Start():matches[0].End()])
+	return true
 }
+
+func trimASCIISpace(s string) string { return strings.Trim(s, " \t\n\v\f\r") }
 
 func newPMFromDataset(options plugintypes.OperatorOptions) (plugintypes.Operator, error) {
 	data := options.Arguments
@@ -90,6 +105,17 @@ func newPMFromDataset(options plugintypes.OperatorOptions) (plugintypes.Operator
 	if !ok {
 		return nil, fmt.Errorf("dataset %q not found", data)
 	}
+	// Decode into a new slice: the dataset is shared with other rules and
+	// with @ipMatchFromDataset, and must not be decoded twice.
+	phrases := make([]string, 0, len(dataset))
+	for _, e := range dataset {
+		if p := trimASCIISpace(decodeHexPhrase(e)); p != "" {
+			phrases = append(phrases, p)
+		}
+	}
+	// Add the lower-cased form of non-ASCII phrases, as @pm and @pmFromFile
+	// do: the matcher folds only ASCII letters.
+	phrases = pmPatterns(phrases)
 	builder := ahocorasick.NewAhoCorasickBuilder(ahocorasick.Opts{
 		AsciiCaseInsensitive: true,
 		MatchOnlyWholeWords:  false,
@@ -97,32 +123,43 @@ func newPMFromDataset(options plugintypes.OperatorOptions) (plugintypes.Operator
 		DFA:                  true,
 	})
 
-	m, _ := memoizeDo(options.Memoizer, data, func() (any, error) { return builder.Build(dataset), nil })
+	// Key by the dataset's decoded content, not its name: the cache is shared
+	// by every WAF in the process, and two WAFs can define the same name with
+	// different entries (GHSA-wc2q-x24m-8c5f).
+	m, _ := memoizeDo(options.Memoizer, memoizeKey("pmFromDataset", phrases...), func() (ahocorasick.AhoCorasick, error) { return builder.Build(phrases), nil })
 
-	return &pm{matcher: m.(ahocorasick.AhoCorasick), minLen: minPatternLen(dataset)}, nil
+	return &pm{matcher: m, minLen: minPatternLen(phrases)}, nil
 }
 
 func newPMFromFile(options plugintypes.OperatorOptions) (plugintypes.Operator, error) {
-	path := options.Arguments
+	filepath := options.Arguments
 
-	data, err := loadFromFile(path, options.Path, options.Root)
+	data, err := loadFromFile(filepath, options.Path, options.Root)
 	if err != nil {
 		return nil, err
 	}
 
 	var lines []string
 	sc := bufio.NewScanner(bytes.NewReader(data))
+	sc.Buffer(nil, len(data)+1)
 	for sc.Scan() {
-		l := sc.Text()
-		l = strings.TrimSpace(l)
+		// Decode first, then trim and skip comments, as ModSecurity v2 does:
+		// a line that decodes to white space alone adds no phrase.
+		l := decodeHexPhrase(sc.Text())
+		l = trimASCIISpace(l)
 		if len(l) == 0 {
 			continue
 		}
 		if l[0] == '#' {
 			continue
 		}
-		lines = append(lines, strings.ToLower(l))
+		lines = append(lines, l)
 	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+
+	lines = pmPatterns(lines)
 
 	builder := ahocorasick.NewAhoCorasickBuilder(ahocorasick.Opts{
 		AsciiCaseInsensitive: true,
@@ -131,7 +168,12 @@ func newPMFromFile(options plugintypes.OperatorOptions) (plugintypes.Operator, e
 		DFA:                  false,
 	})
 
-	return &pm{matcher: builder.Build(lines)}, nil
+	// Key by the file's content, not its path: the cache is shared by every
+	// WAF in the process, and two WAFs can load the same path from different
+	// root filesystems (GHSA-wc2q-x24m-8c5f).
+	m, _ := memoizeDo(options.Memoizer, memoizeKey("pmFromFile", lines...), func() (ahocorasick.AhoCorasick, error) { return builder.Build(lines), nil })
+
+	return &pm{matcher: m, minLen: minPatternLen(lines)}, nil
 }
 
 var errEmptyPaths = errors.New("empty paths")
