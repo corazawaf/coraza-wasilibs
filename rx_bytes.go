@@ -64,19 +64,35 @@ func runesAsBytes(s string) string {
 }
 
 // replaceInvalidUTF8 returns s with every byte that is not part of valid UTF-8 as
-// U+FFFD, and the offset in s of each offset in the result. Go's regexp reads such a
-// byte as U+FFFD, which . and negated classes match, but RE2 does not. The rewrite
-// gives both the same result.
-func replaceInvalidUTF8(s string) (string, []int) {
-	b := make([]byte, 0, len(s)+utf8.UTFMax)
-	offsets := make([]int, 0, len(s)+utf8.UTFMax)
+// U+FFFD. Go's regexp reads such a byte as U+FFFD, which . and negated classes match,
+// but RE2 does not. The rewrite gives both the same result.
+func replaceInvalidUTF8(s string) string {
+	n := len(s)
 	for i := 0; i < len(s); {
 		r, size := utf8.DecodeRuneInString(s[i:])
-		b = utf8.AppendRune(b, r)
-		for len(offsets) < len(b) {
-			offsets = append(offsets, i)
+		if r == utf8.RuneError && size == 1 {
+			n += 2
 		}
 		i += size
 	}
-	return string(b), append(offsets, len(s))
+	b := make([]byte, 0, n)
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		b = utf8.AppendRune(b, r)
+		i += size
+	}
+	return string(b)
+}
+
+// originalOffset returns the offset in s of offset off in replaceInvalidUTF8(s).
+func originalOffset(s string, off int) int {
+	i := 0
+	for n := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if n += utf8.RuneLen(r); n > off {
+			return i
+		}
+		i += size
+	}
+	return i
 }

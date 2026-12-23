@@ -186,8 +186,8 @@ func (o *rx) Evaluate(tx plugintypes.TransactionState, value string) bool {
 		if o.match(tx, value, nil) {
 			return true
 		}
-	} else if text, offsets := replaceInvalidUTF8(value); o.match(tx, text, func(start, end int) string {
-		return value[offsets[start]:offsets[end]]
+	} else if o.match(tx, replaceInvalidUTF8(value), func(start, end int) string {
+		return value[originalOffset(value, start):originalOffset(value, end)]
 	}) {
 		return true
 	}
@@ -244,6 +244,10 @@ var _ plugintypes.Operator = (*binaryRX)(nil)
 // newBinaryRX compiles data, the pattern already wrapped with the mode flags, on the
 // byte matcher, so byte patterns get the same flags as the others.
 func newBinaryRX(data string, options plugintypes.OperatorOptions) (plugintypes.Operator, error) {
+	// pcreSpaceClasses writes \S up to the last code point, which RE2 rejects in
+	// Latin-1 mode, where characters end at \xff.
+	data = strings.ReplaceAll(data, `!-\x{10ffff}`, `!-\xff`)
+
 	re, err := memoizeDo(options.Memoizer, memoizeKey("binaryrx", data), func() (*re2.Regexp, error) { return experimental.CompileLatin1(data) })
 	if err != nil {
 		return nil, err

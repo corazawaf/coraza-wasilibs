@@ -88,7 +88,7 @@ func TestMemoizeDoWrongType(t *testing.T) {
 
 // TestMemoizeKeysDoNotCollide checks that operators with the same argument
 // never get each other's memoized entry, which fails a type assertion and
-// panics in NewWAF. The Coraza rows need a Coraza release after v3.8.1, which
+// panics in NewWAF. The Coraza rows need Coraza v3.8.2 or later, which
 // namespaces Coraza's own keys; before that, Coraza panics when it finds a
 // wasilibs entry under the raw string it uses as a key.
 func TestMemoizeKeysDoNotCollide(t *testing.T) {
@@ -96,7 +96,11 @@ func TestMemoizeKeysDoNotCollide(t *testing.T) {
 	RegisterRX()
 
 	// The cache outlives each subtest, so every Coraza row uses its own pattern.
-	rxKey := func(p string) string { return memoizeKeyPrefix + "rx:false:(?sm)" + p }
+	flags := "(?sm)"
+	if shouldNotUseMultilineRegexesOperatorByDefault {
+		flags = "(?s)"
+	}
+	rxKey := func(p string) string { return memoizeKeyPrefix + "rx:false:" + flags + p }
 	pmKey := func(p string) string { return memoizeKeyPrefix + memoizeKey("pm", p) }
 
 	tests := []struct {
