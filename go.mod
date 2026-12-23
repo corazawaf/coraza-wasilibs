@@ -6,7 +6,7 @@ require (
 	github.com/corazawaf/coraza/v3 v3.9.0
 	github.com/magefile/mage v1.17.0
 	github.com/wasilibs/go-aho-corasick v0.6.0
-	github.com/wasilibs/go-libinjection v0.5.0
+	github.com/wasilibs/go-libinjection v0.7.1
 	github.com/wasilibs/go-re2 v1.6.0
 	golang.org/x/sync v0.25.0
 )
