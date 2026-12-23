@@ -10,9 +10,9 @@ import (
 )
 
 // Test runs the operator unit tests and the CRS regression suite, each with and
-// without coraza.rule.no_regex_multiline, which changes how @rx wraps patterns.
+// without coraza.rule.regex_multiline, which changes how @rx wraps patterns.
 func Test() error {
-	for _, tags := range []string{"", "coraza.rule.no_regex_multiline"} {
+	for _, tags := range []string{"", "coraza.rule.regex_multiline"} {
 		if err := sh.RunV("go", "test", "-tags="+tags, "./..."); err != nil {
 			return err
 		}
